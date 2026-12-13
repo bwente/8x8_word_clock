@@ -1,0 +1,7 @@
+{
+  "name": "wled-word-clock-matrix",
+  "build": {
+    "libArchive": false,
+    "srcDir": "src"
+  }
+}

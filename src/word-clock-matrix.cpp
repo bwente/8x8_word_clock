@@ -1,0 +1,436 @@
+#include "wled.h"
+
+// Brian Wente's 8x8 stencil, https://github.com/bwente/8x8_word_clock
+// WLED 16.0.1 uses exclusive segment stops and a separate buffer per segment.
+namespace {
+constexpr uint8_t LED_COUNT = 64;
+constexpr uint8_t SEGMENT_COUNT = 7;
+constexpr uint32_t DEFAULT_WORD_COLOR = 0x00FFB400;
+constexpr uint8_t PREVIEW_BRIGHTNESS = 32;
+const char NAME[] PROGMEM = "WordClockMatrix";
+constexpr uint8_t CHIME_SLOT = 1;
+// Segment 0 only. Lighthouse leaves the time visible in the word segments.
+const char HOURLY_CHIME[] PROGMEM = R"({"n":"Hourly Chime","udpn":{"nn":true},"seg":[{"id":0,"on":true,"bri":165,"sel":false,"fx":41,"pal":0,"sx":76,"ix":218,"col":[[255,138,24],[0,0,0],[0,0,0]]}]})";
+
+// WLED 16 creates the empty preset file before usermod setup. Require that
+// exact file and no saved configuration, including a config under recovery.
+bool installHourlyChime() {
+  if (WLED_FS.exists("/cfg.json") || configBackupExists() || WLED_FS.exists("/rst.cfg.json") ||
+      WLED_FS.exists("/wsec.json")) return false;
+
+  JSONBufferGuard guard(JSON_LOCK_PRESET_SAVE);
+  if (!guard) return false;
+  const char* path = getPresetsFileName();
+  constexpr char empty[] = R"({"0":{}})";
+  char contents[sizeof(empty) - 1];
+  File file = WLED_FS.open(FPSTR(path), "r");
+  if (!file || file.size() != sizeof(contents) ||
+      file.readBytes(contents, sizeof(contents)) != sizeof(contents) ||
+      memcmp(contents, empty, sizeof(contents)) != 0) return false;
+  file.close();
+
+  if (deserializeJson(*pDoc, FPSTR(HOURLY_CHIME))) return false;
+  const bool written = writeObjectToFileUsingId(path, CHIME_SLOT, pDoc);
+  closeFile();
+  if (!written) return false;
+
+  // The filesystem can report a short write. Only assign a readable preset.
+  file = WLED_FS.open(FPSTR(path), "r");
+  if (!file || deserializeJson(*pDoc, file) || (*pDoc)["1"]["seg"][0]["fx"] != FX_MODE_COMET) return false;
+  presetsModifiedTime = toki.second();
+  updateFSInfo();
+  return true;
+}
+
+struct Span {
+  uint8_t start, stop;
+};
+
+// Segment 0 is the background. Segment 1 controls the color of all six words.
+struct Face {
+  Span words[SEGMENT_COUNT] = {};
+
+  Face(uint8_t h, uint8_t m) {
+    static constexpr Span hours[] = {
+      {56,60}, {27,29}, {35,37}, {29,32}, {32,35}, {37,40},
+      {43,45}, {40,43}, {45,48}, {48,50}, {54,56}, {50,54}
+    };
+    // Five, ten, quarter, twenty, twenty-five, half.
+    static constexpr Span minutes[] = {{0,0}, {16,18}, {6,8}, {8,12}, {12,16}, {12,18}, {2,6}};
+    const uint8_t bucket = m / 5;
+    const bool to = bucket > 6;
+    const uint8_t amount = to ? 12 - bucket : bucket;
+    words[1] = {0,2}; // IT IS
+    words[2] = hours[(h + to) % 12];
+    words[3] = minutes[amount];
+    if (amount) words[4] = to ? Span{22,24} : Span{24,27};
+    else words[5] = {60,64}; // O'CLOCK
+    if (amount % 3) words[6] = {18,22}; // MINUTES
+  }
+};
+
+// Read just one segment from a saved state while holding WLED's JSON lock.
+// Never dispatch preset commands, change global power or queue a whole preset.
+JsonObject presetSegment(uint8_t preset, uint8_t target) {
+  if (!preset || !readObjectFromFileUsingId(getPresetsFileName(), preset, pDoc) || pDoc->overflowed()) return {};
+  JsonVariant segments = (*pDoc)["seg"];
+  if (segments.is<JsonObject>()) {
+    JsonObject item = segments;
+    if ((item["id"] | int(target)) == target && (item["stop"] | -1) != 0) return item;
+  } else {
+    int index = 0;
+    for (JsonObject item : segments.as<JsonArray>()) {
+      const int id = item["id"] | index;
+      if (id == target && (item["stop"] | -1) != 0) return item;
+      ++index;
+    }
+  }
+  return {};
+}
+
+// Standard saved WLED colors are RGB or RGBW arrays. Also accept hex colors.
+bool readColor(JsonVariant value, uint32_t& result) {
+  byte channels[4] = {};
+  if (value.is<JsonArray>()) {
+    if (value.size() < 3 || value.size() > 4) return false;
+    for (size_t i = 0; i < value.size(); ++i) {
+      if (!value[i].is<byte>()) return false;
+      channels[i] = value[i].as<byte>();
+    }
+  } else if (!colorFromHexString(channels, value.as<const char*>())) {
+    return false;
+  }
+  result = RGBW32(channels[0], channels[1], channels[2], channels[3]);
+  return true;
+}
+
+// Retain the normal background in RAM so ending a chime needs no filesystem access.
+struct Background {
+  uint32_t colors[NUM_COLORS] = {};
+  uint8_t mode = FX_MODE_STATIC, palette = 0, opacity = 255;
+  uint8_t speed = DEFAULT_SPEED, intensity = DEFAULT_INTENSITY;
+  uint8_t custom1 = DEFAULT_C1, custom2 = DEFAULT_C2, custom3 = DEFAULT_C3;
+  bool on = false, reverse = false, mirror = false;
+  bool check1 = false, check2 = false, check3 = false;
+
+  bool load(uint8_t preset) {
+    JsonObject seg = presetSegment(preset, 0);
+    if (seg.isNull()) return false;
+    const bool hasColor = readColor(seg["col"][0], colors[0]);
+    if (!hasColor && !seg["fx"].is<byte>()) return false;
+    for (size_t i = 1; i < NUM_COLORS; ++i) readColor(seg["col"][i], colors[i]);
+    mode = seg["fx"] | mode;
+    palette = seg["pal"] | palette;
+    opacity = seg["bri"] | opacity;
+    speed = seg["sx"] | speed;
+    intensity = seg["ix"] | intensity;
+    custom1 = seg["c1"] | custom1;
+    custom2 = seg["c2"] | custom2;
+    custom3 = constrain(seg["c3"] | int(custom3), 0, 31);
+    check1 = seg["o1"] | false;
+    check2 = seg["o2"] | false;
+    check3 = seg["o3"] | false;
+    reverse = seg["rev"] | false;
+    mirror = seg["mi"] | false;
+    on = opacity && (seg["on"] | true);
+    return on;
+  }
+
+  void apply(Segment& seg) const {
+    seg.setMode(mode).setPalette(palette);
+    for (size_t i = 0; i < NUM_COLORS; ++i) seg.colors[i] = colors[i];
+    seg.on = on;
+    seg.freeze = false;
+    seg.selected = false;
+    seg.blendMode = 0;
+    seg.opacity = opacity;
+    seg.speed = speed;
+    seg.intensity = intensity;
+    seg.custom1 = custom1;
+    seg.custom2 = custom2;
+    seg.custom3 = custom3;
+    seg.check1 = check1;
+    seg.check2 = check2;
+    seg.check3 = check3;
+    seg.reverse = reverse;
+    seg.mirror = mirror;
+    seg.markForReset();
+    seg.startTransition(0);
+  }
+};
+
+// Clamp before narrowing and retain the previous value on partial updates.
+template<typename T>
+bool readNumber(JsonVariant value, T& destination, int low, int high) {
+  if (!value.is<int>()) return false;
+  const int number = value.as<int>();
+  destination = constrain(number, low, high);
+  return true;
+}
+
+class WordClockMatrix : public Usermod {
+  bool _enabled = true;
+  uint8_t _dayBright = 180, _nightBright = 32, _nightStart = 22, _nightEnd = 7;
+  uint8_t _backgroundPreset = 0, _foregroundPreset = 0, _chimePreset = 0;
+  uint16_t _chimeSeconds = 60;
+
+  Background _normal;
+  Background _chime;
+  uint32_t _wordColor = DEFAULT_WORD_COLOR;
+  uint32_t _lastTick = 0, _chimeStart = 0;
+  uint8_t _lastHour = 24, _lastMinute = 60;
+  bool _reload = true, _running = false, _chiming = false, _wasOn = false;
+
+  bool isNight(uint8_t h) const {
+    return _nightStart > _nightEnd ? h >= _nightStart || h < _nightEnd
+                                  : h >= _nightStart && h < _nightEnd;
+  }
+
+  static bool validStrip() {
+    return !strip.isMatrix && strip.getLength() == LED_COUNT && strip.getMaxSegments() >= SEGMENT_COUNT;
+  }
+
+  // Allocate before taking any references. appendSegment can move the entire vector.
+  static bool ensureSegments() {
+    while (strip.getSegmentsNum() < SEGMENT_COUNT) {
+      const uint8_t count = strip.getSegmentsNum();
+      strip.appendSegment(0, 2);
+      if (strip.getSegmentsNum() == count) return false;
+      strip.getSegment(count).refreshLightCapabilities();
+    }
+    return true;
+  }
+
+  // A preset may change geometry, freeze a word, or change its blend mode
+  // without changing the number of segments. Repair only the affected slots.
+  bool drawWords(const Face& face) const {
+    bool changed = false;
+    for (uint8_t i = 1; i < SEGMENT_COUNT; ++i) {
+      Segment& seg = strip.getSegment(i);
+      const Span span = face.words[i];
+      if (!span.stop) {
+        if (seg.stop) {
+          seg.deactivate();
+          changed = true;
+        }
+        seg.selected = false;
+        continue;
+      }
+      if (seg.start == span.start && seg.stop == span.stop && seg.grouping == 1 && !seg.spacing &&
+          !seg.offset && seg.on && !seg.freeze && seg.selected == (i == 1) && seg.opacity == 255 &&
+          !seg.blendMode && seg.mode == FX_MODE_STATIC && !seg.palette && seg.colors[0] == _wordColor) continue;
+
+      seg.setGeometry(span.start, span.stop, 1, 0, 0);
+      seg.setMode(FX_MODE_STATIC).setPalette(0);
+      seg.on = true;
+      seg.selected = i == 1;
+      seg.freeze = false;
+      seg.opacity = 255;
+      seg.blendMode = 0;
+      seg.colors[0] = _wordColor;
+      seg.startTransition(0);
+      changed = true;
+    }
+    return changed;
+  }
+
+  // Release the clock's slots only if this instance took control of them.
+  void stopClock() {
+    if (_running && validStrip() && strip.getSegmentsNum()) {
+      for (uint8_t i = 1; i < SEGMENT_COUNT && i < strip.getSegmentsNum(); ++i) {
+        Segment& word = strip.getSegment(i);
+        word.selected = false;
+        word.deactivate();
+      }
+      Segment& bg = strip.getSegment(0);
+      Background idle;
+      // Only an explicit disable should light the full strip. Stay dark on sync loss.
+      if (!_enabled) {
+        bg.setGeometry(0, LED_COUNT, 1, 0, 0);
+        idle.on = true;
+        idle.colors[0] = _wordColor ? _wordColor : DEFAULT_WORD_COLOR;
+        // Lighting all 64 pixels at clock brightness can cause a sudden current spike.
+        if (bri > PREVIEW_BRIGHTNESS) bri = PREVIEW_BRIGHTNESS;
+        applyFinalBri(); // Skip the brightness fade before exposing the full panel.
+      }
+      idle.apply(bg);
+      bg.selected = true;
+      strip.setMainSegmentId(0);
+      stateChanged = true;
+      stateUpdated(CALL_MODE_NO_NOTIFY);
+      strip.trigger();
+    }
+    _running = _chiming = _wasOn = false;
+    _lastMinute = 60;
+    _lastHour = 24;
+    _reload = true;
+  }
+
+  // All preset reads run from loop(), outside WLED's config callback and lock.
+  bool loadNormal() {
+    if (_backgroundPreset || _foregroundPreset) {
+      JSONBufferGuard guard(JSON_LOCK_PRESET_LOAD);
+      if (!guard) return false;
+      _normal = Background();
+      _normal.load(_backgroundPreset);
+      JsonObject fg = presetSegment(_foregroundPreset, 1);
+      readColor(fg["col"][0], _wordColor);
+    } else {
+      _normal = Background();
+    }
+    _chiming = false;
+    _reload = false;
+    return true;
+  }
+
+public:
+  void setup() override {
+    if (installHourlyChime()) {
+      _chimePreset = CHIME_SLOT;
+      configNeedsWrite = true;
+    }
+    // Boot presets, LED configuration and time sync can all finish after setup.
+    _reload = true;
+  }
+
+  void handleOverlayDraw() override {
+    // Hide WLED's full-strip boot color until the first valid clock face.
+    // Leave the stored colors intact, including a boot preset's word color.
+    if (_enabled && !_running && !realtimeMode && validStrip()) strip.fill(0);
+  }
+
+  void loop() override {
+    if ((!_enabled && !_running) || strip.isSuspended() || strip.isServicing() || realtimeMode) return;
+    const uint32_t now = millis();
+    if (now - _lastTick < 250 || strip.isUpdating()) return;
+    _lastTick = now;
+
+    if (!_enabled || !validStrip()) {
+      stopClock();
+      return;
+    }
+
+    const bool synced = toki.getTimeSource() > TOKI_TS_UDP;
+    if (!synced) {
+      if (_running) stopClock();
+      return;
+    }
+    updateLocalTime();
+    const uint8_t h = hour(localTime), m = minute(localTime);
+    const bool powered = bri != 0;
+    const bool reload = _reload;
+    const bool newMinute = h != _lastHour || m != _lastMinute;
+    const bool rebuild = strip.getSegmentsNum() < SEGMENT_COUNT;
+    bool backgroundChanged = rebuild || reload;
+    if (strip.getSegmentsNum() > 1) {
+      const Segment& control = strip.getSegment(1);
+      if (control.isActive() && control.start == 0 && control.stop == 2 && (control.colors[0] || _running)) {
+        _wordColor = control.colors[0];
+      }
+    }
+    if (reload && !loadNormal()) return;
+    if (!ensureSegments()) {
+      _reload = true;
+      return;
+    }
+
+    if (_chiming && (!powered || now - _chimeStart >= _chimeSeconds * 1000UL)) {
+      _chiming = false;
+      backgroundChanged = true;
+    }
+    // Require a real hour boundary. Don't chime on boot, wake or a clock correction.
+    if (!reload && powered && _wasOn && _chimePreset && m == 0 && _lastMinute == 59 &&
+        h == (_lastHour + 1) % 24) {
+      JSONBufferGuard guard(JSON_LOCK_PRESET_LOAD);
+      if (!guard) return;
+      _chime = Background();
+      if (_chime.load(_chimePreset)) {
+        _chiming = true;
+        _chimeStart = now;
+        backgroundChanged = true;
+      }
+    }
+
+    Segment& bg = strip.getSegment(0);
+    if (bg.start || bg.stop != LED_COUNT || bg.grouping != 1 || bg.spacing || bg.offset) {
+      bg.setGeometry(0, LED_COUNT, 1, 0, 0);
+      backgroundChanged = true;
+    }
+    const Background& background = _chiming ? _chime : _normal;
+    if (bg.freeze || bg.on != background.on || bg.selected || bg.blendMode) backgroundChanged = true;
+    if (backgroundChanged) background.apply(bg);
+    bool changed = drawWords(Face(h, m)) || backgroundChanged;
+    if (strip.getMainSegmentId() != 1) {
+      strip.setMainSegmentId(1);
+      changed = true;
+    }
+
+    // Leave WLED off until the user turns it back on.
+    if (powered && (reload || newMinute || !_wasOn)) {
+      const uint8_t level = isNight(h) ? _nightBright : _dayBright;
+      if (bri != level) {
+        bri = level;
+        changed = true;
+      }
+    }
+    _lastHour = h;
+    _lastMinute = m;
+    _wasOn = powered;
+    _running = true;
+    if (changed) {
+      stateChanged = true;
+      stateUpdated(CALL_MODE_NO_NOTIFY);
+      strip.trigger();
+    }
+  }
+
+  void addToJsonInfo(JsonObject& root) override {
+    JsonObject user = root["u"];
+    if (user.isNull()) user = root.createNestedObject("u");
+    JsonArray info = user.createNestedArray(FPSTR(NAME));
+    if (!_enabled) info.add(F("disabled"));
+    else if (!validStrip()) info.add(F("Use 64 LEDs in 1D mode"));
+    else if (!_running) info.add(F("Waiting for time"));
+    else {
+      char timeText[8];
+      snprintf(timeText, sizeof(timeText), "%02u:%02u", unsigned(_lastHour), unsigned(_lastMinute));
+      info.add(timeText);
+      info.add(_chiming ? F("chiming") : isNight(_lastHour) ? F("night") : F("day"));
+    }
+  }
+
+  void addToConfig(JsonObject& root) override {
+    JsonObject cfg = root.createNestedObject(FPSTR(NAME));
+    cfg["enabled"] = _enabled;
+    cfg["dayBright"] = _dayBright;
+    cfg["nightBright"] = _nightBright;
+    cfg["nightStart"] = _nightStart;
+    cfg["nightEnd"] = _nightEnd;
+    cfg["backgroundPreset"] = _backgroundPreset;
+    cfg["foregroundPreset"] = _foregroundPreset;
+    cfg["chimePreset"] = _chimePreset;
+    cfg["chimeDuration"] = _chimeSeconds;
+  }
+
+  bool readFromConfig(JsonObject& root) override {
+    JsonObject cfg = root[FPSTR(NAME)];
+    if (cfg.isNull()) return false;
+    bool complete = getJsonValue(cfg["enabled"], _enabled);
+    complete &= readNumber(cfg["dayBright"], _dayBright, 1, 255);
+    complete &= readNumber(cfg["nightBright"], _nightBright, 1, 255);
+    complete &= readNumber(cfg["nightStart"], _nightStart, 0, 23);
+    complete &= readNumber(cfg["nightEnd"], _nightEnd, 0, 23);
+    complete &= readNumber(cfg["backgroundPreset"], _backgroundPreset, 0, 250);
+    complete &= readNumber(cfg["foregroundPreset"], _foregroundPreset, 0, 250);
+    complete &= readNumber(cfg["chimePreset"], _chimePreset, 0, 250);
+    complete &= readNumber(cfg["chimeDuration"], _chimeSeconds, 1, 600);
+    _reload = true;
+    return complete;
+  }
+
+  uint16_t getId() override { return 1010; }
+};
+} // namespace
+
+static WordClockMatrix wordClockMatrix;
+REGISTER_USERMOD(wordClockMatrix);
