@@ -4,8 +4,8 @@
  * Legacy overlay-based word clock implementation.
  *
  * This is preserved as a reference for the earlier rendering approach that
- * painted a per-pixel mask in handleOverlayDraw(). The canonical WLED usermod
- * for this repo now lives in ../usermod_word_clock_matrix.h.
+ * painted a per-pixel mask in handleOverlayDraw(). The WLED 16 implementation
+ * lives in ../src/word-clock-matrix.cpp.
  */
 class WordClockMatrix : public Usermod {
 private:

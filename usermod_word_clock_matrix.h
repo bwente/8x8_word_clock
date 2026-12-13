@@ -8,7 +8,7 @@
  * By @bwente - https://github.com/bwente/8x8_word_clock
  *
  * Displays time as words on an 8x8 LED matrix with word stencil overlay.
- * This header is the canonical WLED usermod implementation for this repo.
+ * Compatibility header for WLED 0.14.1. The WLED 16 port lives in src/.
  * The earlier overlay-based implementation is preserved under legacy/.
  *
  * Hardware: 64 LEDs in a 1D strip (non-serpentine), arranged as 8x8 grid
@@ -32,6 +32,7 @@ private:
   bool     initDone     = false;
   unsigned long lastTick = 0;
   uint8_t  lastMinute   = 99;
+  uint8_t  lastHour     = 99;
   uint32_t lastCol      = 0xFFFFFFFF;
 
   // Configuration
@@ -41,35 +42,38 @@ private:
   uint8_t  nightEndHour    = 7;
 
   // Preset IDs
-  int16_t  backgroundPresetId = 1;    // Segment 0 state (normally off/black)
-  int16_t  foregroundPresetId = 2;    // Time word colors
-  int16_t  chimePresetId      = 3;    // Hourly chime effect (0 = disabled)
+  int16_t  backgroundPresetId = 0;    // Segment 0 state (0 = off/black)
+  int16_t  foregroundPresetId = 0;    // Time word colors (0 = keep current)
+  int16_t  chimePresetId      = 0;    // Hourly chime effect (0 = disabled)
   uint32_t chimeDuration      = 60000; // ms
   bool     chimeActive        = false;
-  uint32_t chimeStopAt        = 0;
-  bool     presetsCreated     = false;
+  uint32_t chimeStartedAt     = 0;
   uint32_t wordColorBeforeChime = 0;
-  bool     postChimeRestorePending = false;
-  uint32_t postChimeRestoreAt      = 0;
-  uint8_t  postChimeRestoreRepeats = 0;
+  uint32_t normalWordColorFallback = RGBW32(255, 180, 0, 0);
+
+  enum PresetPhase : uint8_t {
+    PRESET_IDLE,
+    PRESET_WAIT_CHIME,
+    PRESET_WAIT_NORMAL_BACKGROUND,
+    PRESET_WAIT_NORMAL_FOREGROUND
+  };
+  PresetPhase presetPhase = PRESET_IDLE;
+  bool presetStepComplete = false;
+  bool presetStepSucceeded = false;
+  bool foregroundPresetApplied = false;
 
   // PROGMEM strings
   static const char _name[];
   static const char _enabled[];
 
   void clearSegment(uint8_t segId) {
-    if (segId == 6) {
-      // Keep last segment present to preserve IDs, park on MINUTES area.
-      strip.setSegment(segId, 18, 19);
-      Segment& s = strip.getSegment(segId);
-      s.setOption(SEG_OPTION_ON, false);
-      s.setOption(SEG_OPTION_SELECTED, false);
-      s.setMode(FX_MODE_STATIC);
-      s.setPalette(0);
-      s.colors[0] = RGBW32(0,0,0,0);
-      return;
-    }
-    strip.setSegment(segId, 0, 0);
+    // WLED 0.14.1 skips inactive segments without advancing its render index.
+    // Keep every slot present and freeze unused words so they draw no pixels.
+    strip.setSegment(segId, 0, 1);
+    Segment& s = strip.getSegment(segId);
+    s.setOption(SEG_OPTION_ON, false);
+    s.setOption(SEG_OPTION_SELECTED, false);
+    s.setOption(SEG_OPTION_FREEZE, true);
   }
 
   void ensureWordSegments() {
@@ -107,6 +111,7 @@ private:
     lockStatic(segId);
     Segment& seg = strip.getSegment(segId);
     seg.colors[0] = strip.getSegment(1).colors[0];
+    seg.setOption(SEG_OPTION_FREEZE, false);
     seg.setOption(SEG_OPTION_ON, true);
     seg.setOption(SEG_OPTION_SELECTED, false);
   }
@@ -117,6 +122,17 @@ private:
   }
 
   void syncWordColorsIfNeeded() {
+    if (strip.getSegmentsNum() < 7) {
+      uint32_t fallbackColor = lastCol == 0xFFFFFFFF
+        ? RGBW32(255, 180, 0, 0)
+        : lastCol;
+      uint32_t wordColor = strip.getSegmentsNum() > 1
+        ? strip.getSegment(1).colors[0]
+        : fallbackColor;
+      restoreWordSegments(wordColor, false);
+      return;
+    }
+
     uint32_t c = strip.getSegment(1).colors[0];
     if (c == lastCol) return;
     lastCol = c;
@@ -124,7 +140,7 @@ private:
       strip.getSegment(i).colors[0] = c;
       lockStatic(i);
     }
-    colorUpdated(CALL_MODE_DIRECT_CHANGE);
+    stateUpdated(CALL_MODE_DIRECT_CHANGE);
   }
 
   void mapHourToSeg2(uint8_t h) {
@@ -153,116 +169,180 @@ private:
   }
 
   void applyTimeBasedBrightness(uint8_t hourNow) {
-    strip.setBrightness(isNightTime(hourNow) ? nightBrightness : dayBrightness);
+    // bri is WLED's authoritative brightness value. Writing only to
+    // strip.setBrightness() is temporary because WLED state updates reapply bri.
+    bri = isNightTime(hourNow) ? nightBrightness : dayBrightness;
   }
 
-  void createDefaultPresets() {
-    if (presetsCreated) return;
-
-    // Note: WLED's savePreset API varies by version
-    // This is a simplified approach - actual implementation may need adjustment
-
-    DEBUG_PRINTLN(F("WordClock: Creating default presets..."));
-
-    // We'll set the segments manually since preset saving API is complex
-    // Users can save these configurations as presets manually
-
-    presetsCreated = true;
-    DEBUG_PRINTLN(F("WordClock: Default configuration ready"));
+  void setBackgroundOff() {
+    Segment& bg = strip.getSegment(0);
+    bg.setOption(SEG_OPTION_ON, false);
+    bg.setOption(SEG_OPTION_SELECTED, false);
+    bg.setMode(FX_MODE_STATIC);
+    bg.setPalette(0);
+    bg.colors[0] = RGBW32(0,0,0,0);
   }
 
-  void applyNormalMode() {
-    // Apply background preset (segment 0 off/black)
+  void queuePreset(uint8_t presetId, PresetPhase phase) {
+    presetPhase = phase;
+    presetStepComplete = false;
+    presetStepSucceeded = false;
+    // Presets are applied later by handlePresets(). CALL_MODE_NO_NOTIFY gives
+    // onStateChange() a reliable completion signal without network chatter.
+    applyPreset(presetId, CALL_MODE_NO_NOTIFY);
+  }
+
+  void selectWordControlSegment() {
+    ensureWordSegments();
+    for (uint8_t i = 0; i < strip.getSegmentsNum(); i++) {
+      strip.getSegment(i).setOption(SEG_OPTION_SELECTED, false);
+    }
+    strip.getSegment(1).setOption(SEG_OPTION_SELECTED, true);
+  }
+
+  void restoreWordSegments(uint32_t fallbackColor, bool useForegroundPresetColor) {
+    uint32_t wordColor = fallbackColor;
+    if (useForegroundPresetColor && strip.getSegmentsNum() > 1) {
+      wordColor = strip.getSegment(1).colors[0];
+    }
+
+    ensureWordSegments();
+    selectWordControlSegment();
+    strip.setSegment(1, 0, 2);
+    Segment& words = strip.getSegment(1);
+    words.setOption(SEG_OPTION_ON, true);
+    words.setOption(SEG_OPTION_SELECTED, true);
+    words.setMode(FX_MODE_STATIC);
+    words.setPalette(0);
+    words.colors[0] = wordColor;
+
+    updateLocalTime();
+    applyTimeBasedBrightness(hour(localTime));
+    displayTime(hour(localTime), minute(localTime));
+    lastHour = hour(localTime);
+    lastMinute = minute(localTime);
+    enforceWordAppearance();
+    stateUpdated(CALL_MODE_DIRECT_CHANGE);
+  }
+
+  void finishNormalMode() {
+    presetPhase = PRESET_IDLE;
+    presetStepComplete = false;
+    presetStepSucceeded = false;
+    restoreWordSegments(normalWordColorFallback, foregroundPresetApplied);
+  }
+
+  void applyNormalMode(bool preserveFallbackColor = false) {
+    foregroundPresetApplied = false;
+    if (!preserveFallbackColor) {
+      normalWordColorFallback = strip.getSegmentsNum() > 1
+        ? strip.getSegment(1).colors[0]
+        : RGBW32(255, 180, 0, 0);
+    }
+
     if (backgroundPresetId > 0 && backgroundPresetId <= 250) {
-      applyPreset((uint16_t)backgroundPresetId, CALL_MODE_DIRECT_CHANGE);
-    } else {
-      // Fallback: turn off segment 0
-      Segment& bg = strip.getSegment(0);
-      bg.setOption(SEG_OPTION_ON, false);
-      bg.colors[0] = RGBW32(0,0,0,0);
+      queuePreset((uint8_t)backgroundPresetId, PRESET_WAIT_NORMAL_BACKGROUND);
+      return;
     }
 
-    // Apply foreground preset (time word colors)
+    setBackgroundOff();
     if (foregroundPresetId > 0 && foregroundPresetId <= 250) {
-      applyPreset((uint16_t)foregroundPresetId, CALL_MODE_DIRECT_CHANGE);
+      selectWordControlSegment();
+      queuePreset((uint8_t)foregroundPresetId, PRESET_WAIT_NORMAL_FOREGROUND);
+      return;
     }
+
+    finishNormalMode();
   }
 
   void startChime(uint8_t hourNow) {
-    if (chimeActive || chimePresetId <= 0) return;
+    if (chimeActive || presetPhase != PRESET_IDLE || chimePresetId <= 0 || chimePresetId > 250) return;
 
     // Capture current word color so we can restore after chime
     wordColorBeforeChime = strip.getSegment(1).colors[0];
-    postChimeRestorePending = false;
-
-    // Apply chime preset
-    applyPreset((uint16_t)chimePresetId, CALL_MODE_DIRECT_CHANGE);
-
-    // Override brightness based on time of day
-    applyTimeBasedBrightness(hourNow);
-
-    // Display current time (will show over background effect)
-    displayTime(hourNow, 0);
-    enforceWordAppearance();
-    colorUpdated(CALL_MODE_DIRECT_CHANGE);
-
     chimeActive = true;
-    chimeStopAt = millis() + chimeDuration;
+    applyTimeBasedBrightness(hourNow);
+    queuePreset((uint8_t)chimePresetId, PRESET_WAIT_CHIME);
   }
 
   void stopChime() {
     if (!chimeActive) return;
-
-    // Restore background preset (segment 0)
-    if (backgroundPresetId > 0 && backgroundPresetId <= 250) {
-      applyPreset((uint16_t)backgroundPresetId, CALL_MODE_DIRECT_CHANGE);
-    } else {
-      // Fallback: turn off segment 0
-      Segment& bg = strip.getSegment(0);
-      bg.setOption(SEG_OPTION_ON, false);
-      bg.colors[0] = RGBW32(0,0,0,0);
-    }
-
     chimeActive = false;
-
-    // Defer word restore to allow preset to apply
-    postChimeRestorePending = true;
-    postChimeRestoreRepeats = 3;
-    postChimeRestoreAt = millis() + 250;
+    normalWordColorFallback = wordColorBeforeChime;
+    applyNormalMode(true);
   }
 
-  void restoreAfterChime() {
-    ensureWordSegments();
+  void processPresetSequence() {
+    if (presetPhase == PRESET_IDLE || !presetStepComplete) return;
 
-    // Restore word segments to a known layout
+    presetStepComplete = false;
+    switch (presetPhase) {
+      case PRESET_WAIT_CHIME:
+        if (!presetStepSucceeded) {
+          presetPhase = PRESET_IDLE;
+          chimeActive = false;
+          normalWordColorFallback = wordColorBeforeChime;
+          applyNormalMode(true);
+          break;
+        }
+        presetPhase = PRESET_IDLE;
+        restoreWordSegments(wordColorBeforeChime, false);
+        chimeStartedAt = millis();
+        break;
+      case PRESET_WAIT_NORMAL_BACKGROUND:
+        if (!presetStepSucceeded) setBackgroundOff();
+        if (foregroundPresetId > 0 && foregroundPresetId <= 250) {
+          selectWordControlSegment();
+          queuePreset((uint8_t)foregroundPresetId, PRESET_WAIT_NORMAL_FOREGROUND);
+        } else {
+          finishNormalMode();
+        }
+        break;
+      case PRESET_WAIT_NORMAL_FOREGROUND:
+        foregroundPresetApplied = presetStepSucceeded;
+        finishNormalMode();
+        break;
+      default:
+        presetPhase = PRESET_IDLE;
+        break;
+    }
+  }
+
+  void initializeClockSegments() {
+    strip.setSegment(0, 0, 64);
+    setBackgroundOff();
+
     strip.setSegment(1, 0, 2);
-    {
-      Segment& s1 = strip.getSegment(1);
-      s1.setOption(SEG_OPTION_ON, true);
-      s1.setOption(SEG_OPTION_SELECTED, true);
-      s1.setMode(FX_MODE_STATIC);
-      s1.setPalette(0);
-      s1.colors[0] = wordColorBeforeChime;
-    }
-    for (uint8_t i = 2; i <= 6; i++) {
-      strip.setSegment(i, 0, 0);
-      Segment& s = strip.getSegment(i);
-      s.setOption(SEG_OPTION_ON, true);
-      s.setOption(SEG_OPTION_SELECTED, false);
-      s.setMode(FX_MODE_STATIC);
-      s.setPalette(0);
-    }
+    Segment& words = strip.getSegment(1);
+    if (words.colors[0] == 0) words.colors[0] = RGBW32(255, 180, 0, 0);
+    words.setOption(SEG_OPTION_ON, true);
+    words.setOption(SEG_OPTION_SELECTED, true);
+    words.setMode(FX_MODE_STATIC);
+    words.setPalette(0);
 
-    // Update to current time
-    updateLocalTime();
-    applyTimeBasedBrightness(hour(localTime));
-    displayTime(hour(localTime), minute(localTime));
-    enforceWordAppearance();
-    colorUpdated(CALL_MODE_DIRECT_CHANGE);
+    ensureWordSegments();
+  }
+
+  void disableClockSegments() {
+    presetPhase = PRESET_IDLE;
+    presetStepComplete = false;
+    presetStepSucceeded = false;
+    chimeActive = false;
+    setBackgroundOff();
+
+    ensureWordSegments();
+    for (uint8_t i = 1; i <= 5; i++) strip.setSegment(i, 0, 0);
+    clearSegment(6);
+    strip.trigger();
   }
 
   void displayTime(uint8_t hourVal, uint8_t minuteVal) {
     ensureWordSegments();
+    // Presets can leave IT IS switched off or frozen even with all slots present.
+    strip.setSegment(1, 0, 2);
+    lockStatic(1);
+    strip.getSegment(1).setOption(SEG_OPTION_ON, true);
+    strip.getSegment(1).setOption(SEG_OPTION_FREEZE, false);
 
     clearSegment(2);
     clearSegment(3);
@@ -335,117 +415,68 @@ public:
     if (enabled == en) return;
 
     if (enabled && !en) {
-      // Disabling
-      for (uint8_t i = 2; i <= 6; i++) {
-        clearSegment(i);
-      }
-      if (chimeActive) {
-        stopChime();
-        postChimeRestorePending = false;
-        postChimeRestoreRepeats = 0;
-      }
+      disableClockSegments();
     }
 
     enabled = en;
 
     if (enabled && initDone) {
-      // Re-enabling
+      initializeClockSegments();
       applyNormalMode();
-      updateLocalTime();
-      lastMinute = 99; // Force update
-      applyTimeBasedBrightness(hour(localTime));
-      displayTime(hour(localTime), minute(localTime));
-      enforceWordAppearance();
     }
   }
 
   inline bool isEnabled() { return enabled; }
 
   void setup() override {
-    // Create default presets on first run
-    createDefaultPresets();
-
-    // Segment 0: background (off by default, or use backgroundPreset)
-    strip.setSegment(0, 0, 64);
-    {
-      Segment& s = strip.getSegment(0);
-      s.colors[0] = RGBW32(0,0,0,0);
-      s.setOption(SEG_OPTION_ON, false);
-      s.setOption(SEG_OPTION_SELECTED, false);
-      s.setMode(FX_MODE_STATIC);
-      s.setPalette(0);
-    }
-
-    // Segment 1: IT IS (always on, user can change color)
-    strip.setSegment(1, 0, 2);
-    {
-      Segment& s = strip.getSegment(1);
-      // Set default warm amber color
-      if (s.colors[0] == 0) {
-        s.colors[0] = RGBW32(255, 180, 0, 0);
-      }
-      s.setOption(SEG_OPTION_ON, true);
-      s.setOption(SEG_OPTION_SELECTED, true);
-      s.setMode(FX_MODE_STATIC);
-      s.setPalette(0);
-    }
-
-    // Segments 2-6: word segments
-    for (uint8_t i = 2; i <= 6; i++) {
-      strip.setSegment(i, 0, 0);
-      Segment& s = strip.getSegment(i);
-      s.setOption(SEG_OPTION_ON, true);
-      s.setOption(SEG_OPTION_SELECTED, false);
-      s.setMode(FX_MODE_STATIC);
-      s.setPalette(0);
-    }
-
-    updateLocalTime();
-    applyTimeBasedBrightness(hour(localTime));
-    displayTime(hour(localTime), minute(localTime));
-    lastMinute = minute(localTime);
-    lastCol = strip.getSegment(1).colors[0];
-    enforceWordAppearance();
-    colorUpdated(CALL_MODE_DIRECT_CHANGE);
-
     initDone = true;
+    if (!enabled) return;
+
+    initializeClockSegments();
+    applyNormalMode();
   }
 
   void loop() override {
     if (!enabled || strip.isUpdating()) return;
 
-    // Fast path: check every 250ms
-    if (millis() - lastTick < 250) {
-      if (chimeActive && millis() >= chimeStopAt) stopChime();
-      if (postChimeRestorePending && millis() >= postChimeRestoreAt) {
-        restoreAfterChime();
-        if (postChimeRestoreRepeats > 1) {
-          postChimeRestoreRepeats--;
-          postChimeRestoreAt = millis() + 250;
-        } else {
-          postChimeRestorePending = false;
-          postChimeRestoreRepeats = 0;
-        }
-      }
+    processPresetSequence();
+    if (presetPhase != PRESET_IDLE) return;
+
+    uint32_t now = millis();
+    if (chimeActive && now - chimeStartedAt >= chimeDuration) {
+      stopChime();
+      return;
+    }
+
+    if (now - lastTick < 250) {
       syncWordColorsIfNeeded();
       return;
     }
-    lastTick = millis();
+    lastTick = now;
 
     updateLocalTime();
     uint8_t m = minute(localTime);
     uint8_t h = hour(localTime);
 
-    if (m == lastMinute) return;
+    if (m == lastMinute && h == lastHour) return;
+    bool minuteChanged = m != lastMinute;
     lastMinute = m;
+    lastHour = h;
 
     applyTimeBasedBrightness(h);
     displayTime(h, m);
     enforceWordAppearance();
-    colorUpdated(CALL_MODE_DIRECT_CHANGE);
+    stateUpdated(CALL_MODE_DIRECT_CHANGE);
 
-    if (m == 0 && chimePresetId > 0) {
+    if (minuteChanged && m == 0 && chimePresetId > 0) {
       startChime(h);
+    }
+  }
+
+  void onStateChange(uint8_t mode) override {
+    if (presetPhase != PRESET_IDLE && mode == CALL_MODE_NO_NOTIFY) {
+      presetStepSucceeded = errorFlag == ERR_NONE;
+      presetStepComplete = true;
     }
   }
 
@@ -469,7 +500,7 @@ public:
     // Show current time
     updateLocalTime();
     char timeStr[16];
-    sprintf(timeStr, "%02d:%02d", hour(localTime), minute(localTime));
+    snprintf(timeStr, sizeof(timeStr), "%02d:%02d", hour(localTime), minute(localTime));
     arr.add(timeStr);
 
     // Show status
@@ -493,7 +524,6 @@ public:
     top["foregroundPreset"]     = foregroundPresetId;
     top["chimePreset"]          = chimePresetId;
     top["chimeDuration"]        = chimeDuration / 1000;
-    top["presetsCreated"]       = presetsCreated;
   }
 
   bool readFromConfig(JsonObject& root) override {
@@ -501,20 +531,22 @@ public:
     if (top.isNull()) return false;
 
     bool configComplete = true;
+    bool requestedEnabled = enabled;
 
-    configComplete &= getJsonValue(top[FPSTR(_enabled)], enabled, true);
+    configComplete &= getJsonValue(top[FPSTR(_enabled)], requestedEnabled, true);
     configComplete &= getJsonValue(top["dayBright"], dayBrightness, 180);
     configComplete &= getJsonValue(top["nightBright"], nightBrightness, 32);
     configComplete &= getJsonValue(top["nightStart"], nightStartHour, 22);
     configComplete &= getJsonValue(top["nightEnd"], nightEndHour, 7);
-    configComplete &= getJsonValue(top["backgroundPreset"], backgroundPresetId, 1);
-    configComplete &= getJsonValue(top["foregroundPreset"], foregroundPresetId, 2);
-    configComplete &= getJsonValue(top["chimePreset"], chimePresetId, 3);
-    configComplete &= getJsonValue(top["presetsCreated"], presetsCreated, false);
+    configComplete &= getJsonValue(top["backgroundPreset"], backgroundPresetId, 0);
+    configComplete &= getJsonValue(top["foregroundPreset"], foregroundPresetId, 0);
+    configComplete &= getJsonValue(top["chimePreset"], chimePresetId, 0);
 
     uint32_t chimeSec = chimeDuration / 1000;
     configComplete &= getJsonValue(top["chimeDuration"], chimeSec, 60);
-    chimeDuration = chimeSec * 1000;
+    if (chimeSec < 1) chimeSec = 1;
+    else if (chimeSec > 600) chimeSec = 600;
+    chimeDuration = chimeSec * 1000UL;
 
     // Validate ranges
     dayBrightness = constrain(dayBrightness, 1, 255);
@@ -524,7 +556,20 @@ public:
     backgroundPresetId = constrain(backgroundPresetId, 0, 250);
     foregroundPresetId = constrain(foregroundPresetId, 0, 250);
     chimePresetId = constrain(chimePresetId, 0, 250);
-    chimeDuration = constrain(chimeDuration, 1000, 600000);
+
+    if (!initDone) {
+      enabled = requestedEnabled;
+    } else if (requestedEnabled != enabled) {
+      enable(requestedEnabled);
+    } else if (enabled) {
+      // Apply changed brightness, schedule, and preset settings immediately.
+      presetPhase = PRESET_IDLE;
+      presetStepComplete = false;
+      presetStepSucceeded = false;
+      chimeActive = false;
+      initializeClockSegments();
+      applyNormalMode();
+    }
 
     return configComplete;
   }

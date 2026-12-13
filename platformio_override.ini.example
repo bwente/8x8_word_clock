@@ -1,0 +1,29 @@
+[platformio]
+default_envs = wordclock_esp32
+
+[env:wordclock_esp32]
+extends = env:esp32dev
+custom_usermods = wled-word-clock-matrix = symlink://../usermods/word-clock-matrix
+build_flags = ${env:esp32dev.build_flags}
+  -D DATA_PINS=16
+  -D PIXEL_COUNTS=64
+  -D SERVERNAME=\"WLED-CLOCK\"
+  -D WLED_NTP_ENABLED=true
+
+[env:wordclock_esp32c3]
+extends = env:esp32c3dev
+custom_usermods = ${env:wordclock_esp32.custom_usermods}
+build_flags = ${env:esp32c3dev.build_flags}
+  -D DATA_PINS=4
+  -D PIXEL_COUNTS=64
+  -D SERVERNAME=\"WLED-CLOCK\"
+  -D WLED_NTP_ENABLED=true
+
+[env:wordclock_esp8266]
+extends = env:nodemcuv2
+custom_usermods = ${env:wordclock_esp32.custom_usermods}
+build_flags = ${env:nodemcuv2.build_flags}
+  -D DATA_PINS=2
+  -D PIXEL_COUNTS=64
+  -D SERVERNAME=\"WLED-CLOCK\"
+  -D WLED_NTP_ENABLED=true
