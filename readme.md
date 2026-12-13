@@ -29,6 +29,12 @@ On Apple Silicon, the default ESP8266 compiler may report `Bad CPU type`. The [E
 - In **Time & Macros**, check NTP and set your local time zone. The face stays dark until WLED has a time source. Check **Info → WordClockMatrix** for the time, status or setup warning. The module ID in `/json/info` is `1010`.
 - In **Usermods**, check the `WordClockMatrix` settings. The clock respects WLED's power switch. It reapplies scheduled brightness on power-on, a minute change or a settings change.
 
+## Preview WLED effects
+
+In **Config → Usermods → WordClockMatrix**, uncheck **enabled** and save. A running clock releases its word segments and selects segment 0 across all 64 LEDs. It starts with the solid word color, using amber if the words were black. Choose an effect in WLED as usual.
+
+Preview brightness starts at the lower of the current setting and 32/255 because the whole panel lights up. If WLED is off, it stays off until you turn it on. Re-enable the clock and save to restore the clock face, scheduled brightness and configured presets. The clock leaves WLED alone if it boots disabled.
+
 ## Hourly chime
 
 On a fresh install, the clock creates **Hourly Chime** in WLED preset 1 and sets `chimePreset` to `1`. At the top of each hour, an amber Lighthouse trail moves behind the words for 60 seconds. The clock then restores the normal background. The clock must be on and synchronized as the hour changes.
@@ -47,7 +53,7 @@ The normal presets load at startup and when settings are saved. Save the setting
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `enabled` | `true` | Enable the clock. Disabling a running clock clears its display. |
+| `enabled` | `true` | Enable the clock. Disable it to preview effects on the full panel. |
 | `dayBright` | `180` | Day brightness, 1–255 |
 | `nightBright` | `32` | Night brightness, 1–255 |
 | `nightStart` | `22` | First night hour, 0–23 |

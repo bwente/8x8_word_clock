@@ -100,6 +100,8 @@ struct TimeSource {
 } toki;
 
 byte bri = 128;
+byte appliedBrightness = 128;
+void applyFinalBri() { appliedBrightness = bri; }
 bool stateChanged = false, realtimeMode = false;
 void stateUpdated(byte mode) {
   assert(mode == CALL_MODE_NO_NOTIFY);

@@ -196,10 +196,50 @@ void recovery() {
   strip.appendSegment(0, 64);
   step(65);
   assert(words(0xFFFFFFFF) == expected(65));
-  configure(R"({"WordClockMatrix":{"enabled":false}})");
+  toki.source = 0;
   step(65);
   assert(words().none() && !strip.getSegment(0).on && strip.main == 0);
-  puts("PASS: clock sync, invalid strip, frozen and missing segments, live RGBW, disable");
+  puts("PASS: clock sync and sync loss, invalid strip, frozen and missing segments, live RGBW");
+}
+
+void previewEffects() {
+  const char* disable = R"({"WordClockMatrix":{"enabled":false}})";
+  const char* enable = R"({"WordClockMatrix":{"enabled":true}})";
+  start();
+  step(720);
+  strip.getSegment(1).colors[0] = 0x54009C;
+  step(720);
+  configure(disable);
+  step(720);
+  const auto& bg = strip.getSegment(0);
+  assert(strip.main == 0 && bg.on && bg.selected && !bg.freeze && words().none());
+  assert(bg.start == 0 && bg.stop == 64 && bg.opacity == 255 && bg.mode == FX_MODE_STATIC);
+  assert(bg.colors[0] == 0x54009C && bri == 32 && appliedBrightness == 32);
+  for (size_t i = 1; i < strip.getSegmentsNum(); ++i) assert(!strip.getSegment(i).selected);
+
+  // WLED owns the segment until the clock is explicitly enabled again.
+  strip.getSegment(0).setMode(17);
+  bri = 19;
+  step(721);
+  assert(bg.mode == 17 && bri == 19);
+  configure(enable);
+  step(721);
+  assert(!bg.on && strip.main == 1 && words(0x54009C) == expected(721) && bri == 180);
+
+  // A black foreground needs a visible fallback. Never raise low brightness or turn on power.
+  strip.getSegment(1).colors[0] = 0;
+  step(721);
+  bri = 9;
+  configure(disable);
+  step(721);
+  assert(bg.on && bg.selected && bg.colors[0] == DEFAULT_WORD_COLOR && bri == 9);
+  configure(enable);
+  step(721);
+  bri = 0;
+  configure(disable);
+  step(721);
+  assert(!bri && !appliedBrightness && bg.on && bg.selected && words().none());
+  puts("PASS: full-strip effects, live edits, re-enable, black fallback, low brightness and power off");
 }
 
 void settings() {
@@ -272,7 +312,10 @@ void presetTests() {
   assert(bg.mode == 6);
   configure(R"({"WordClockMatrix":{"enabled":false}})");
   step(180);
-  assert(!bg.on && words().none());
+  assert(bg.on && bg.selected && bg.mode == FX_MODE_STATIC && bg.colors[0] == 0x0A070809 && words().none());
+  configure(R"({"WordClockMatrix":{"enabled":true}})");
+  step(180);
+  assert(bg.on && bg.mode == 11 && bg.colors[0] == 0x040506 && words(0x0A070809) == expected(180));
   puts("PASS: preset isolation, lock retry, chime, timer rollover, missing presets, disable during chime");
 }
 
@@ -280,6 +323,7 @@ int main() {
   firstInstall();
   fullDay();
   recovery();
+  previewEffects();
   settings();
   presetTests();
 }

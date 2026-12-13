@@ -6,6 +6,7 @@ namespace {
 constexpr uint8_t LED_COUNT = 64;
 constexpr uint8_t SEGMENT_COUNT = 7;
 constexpr uint32_t DEFAULT_WORD_COLOR = 0x00FFB400;
+constexpr uint8_t PREVIEW_BRIGHTNESS = 32;
 const char NAME[] PROGMEM = "WordClockMatrix";
 constexpr uint8_t CHIME_SLOT = 1;
 // Segment 0 only. Lighthouse leaves the time visible in the word segments.
@@ -237,10 +238,22 @@ class WordClockMatrix : public Usermod {
   void stopClock() {
     if (_running && validStrip() && strip.getSegmentsNum()) {
       for (uint8_t i = 1; i < SEGMENT_COUNT && i < strip.getSegmentsNum(); ++i) {
-        strip.getSegment(i).deactivate();
+        Segment& word = strip.getSegment(i);
+        word.selected = false;
+        word.deactivate();
       }
       Segment& bg = strip.getSegment(0);
-      Background().apply(bg);
+      Background idle;
+      // Only an explicit disable should light the full strip. Stay dark on sync loss.
+      if (!_enabled) {
+        bg.setGeometry(0, LED_COUNT, 1, 0, 0);
+        idle.on = true;
+        idle.colors[0] = _wordColor ? _wordColor : DEFAULT_WORD_COLOR;
+        // Lighting all 64 pixels at clock brightness can cause a sudden current spike.
+        if (bri > PREVIEW_BRIGHTNESS) bri = PREVIEW_BRIGHTNESS;
+        applyFinalBri(); // Skip the brightness fade before exposing the full panel.
+      }
+      idle.apply(bg);
       bg.selected = true;
       strip.setMainSegmentId(0);
       stateChanged = true;
